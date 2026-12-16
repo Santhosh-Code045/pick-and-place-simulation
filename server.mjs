@@ -1,8 +1,12 @@
+import './plc.js'
 import http from 'node:http'
 import net from 'node:net'
 import {readFile} from 'node:fs/promises'
 import {setTimeout as sleep} from 'node:timers/promises'
 const port=Number(process.env.PORT||8080),base=Number(process.env.MW_BASE||0)
+const {inputs,outputs}=globalThis.CellPLC
+const requestWord=inputs.length+outputs.length
+const maxValues={Phase:8,Age:1201,Weight:30000,Force:1000,Loaded:8}
 let transaction=0,active=false
 function request(socket,fn,start,n,words=[]){
  const packet=Buffer.alloc(12+(words.length?1+2*n:0))
@@ -30,23 +34,24 @@ async function exchange(words){
  try{
  const read=(start,n)=>request(socket,3,start,n)
  const write=(start,v)=>request(socket,16,start,v.length,v)
- const [req,ack]=await read(17,2)
+ const [req,ack]=await read(requestWord,2)
  if(req!==ack)throw Error('PLC not ready')
  const seq=ack%32000+1
- await write(0,words);await write(17,[seq])
+ await write(0,words);await write(requestWord,[seq])
  for(let i=0;i<50;i++){
   await sleep(5)
-  const v=await read(10,9)
-  if(v[8]===seq)return v.slice(0,7)
+  const v=await read(inputs.length,outputs.length+2)
+  if(v.at(-1)===seq)return v.slice(0,outputs.length)
  }
  throw Error('No acknowledgement')
  }finally{clearTimeout(timer);socket.destroy()}
 }
-const pages={'/':'index.html','/index.html':'index.html','/app.js':'app.js'}
+const pages={'/':'index.html'}
+for(const file of ['index.html','app.js','plc.js','ladder.js','programs.js','scene.js','style.css','vendor/three.min.js'])pages['/'+file]=file
 http.createServer(async(req,res)=>{
  if(req.headers.host!=='127.0.0.1:'+port&&req.headers.host!=='localhost:'+port)return res.writeHead(403).end()
  if(req.method==='GET'&&Object.hasOwn(pages,req.url)){
-  res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':'text/html; charset=utf-8')
+  res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.css')?'text/css':'text/html; charset=utf-8')
   return res.end(await readFile(new URL(pages[req.url],import.meta.url)))
  }
  if(req.url!=='/scan'||req.method!=='POST'||req.headers.origin!=='http://'+req.headers.host||req.headers['content-type']!=='application/json'||active)return res.writeHead(403).end()
@@ -55,7 +60,7 @@ http.createServer(async(req,res)=>{
   let body=''
   for await(const chunk of req){body+=chunk;if(body.length>128)throw Error()}
   const v=JSON.parse(body)
-  if(!Array.isArray(v)||v.length!==10||v.some((x,i)=>!Number.isInteger(x)||x<0||x>(i===8?1201:i===9?8:1)))throw Error()
+  if(!Array.isArray(v)||v.length!==inputs.length||v.some((x,i)=>!Number.isInteger(x)||x<0||x>(maxValues[inputs[i]]??1)))throw Error()
   res.end(JSON.stringify(await exchange(v)))
  }catch{res.writeHead(503).end()}finally{active=false}
 }).listen(port,'127.0.0.1',()=>console.log('http://127.0.0.1:'+port))
